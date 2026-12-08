@@ -1063,14 +1063,10 @@ class exporter(object):
                 i["id"]: i for i in self.generator.getData("stock.route", object=True)
             }
             for k, v in self.routes.items():
-                mto = False
-                for rule in v.rule_ids:
-                    if (
-                        rule.action == "pull"
-                        and rule.procure_method == "make_to_order"
-                        and rule.location_dest_id.usage == "internal"
-                    ):
-                        mto = True
+                mto = bool(v.rule_ids) and all(
+                    rule.action == "pull" and rule.procure_method == "make_to_order"
+                    for rule in v.rule_ids
+                )
                 if mto:
                     self.routes_mto.append(k)
 
@@ -2146,44 +2142,32 @@ class exporter(object):
         """
         try:
 
-            # Get all move ids
-            # We only read the open ones
-
+            # Index open stock moves by ID.
             stock_moves_dict = {
-                i["id"]: i
-                for i in self.generator.getData(
+                move.id: move
+                for move in self.generator.getData(
                     "stock.move",
                     search=[
                         (
                             "state",
                             "in",
                             ["waiting", "partially_available", "assigned", "confirmed"],
-                        )
+                        ),
                     ],
-                    fields=[
-                        "id",
-                        "move_orig_ids",
-                        "product_id",
-                        "date",
-                        "quantity",
-                        "procure_method",
-                        "product_uom_qty",
-                        "uom_id",
-                        "state",
-                        "move_line_ids",
-                        "picking_type_id",
-                    ],
+                    object=True,
                 )
             }
 
+            def getOpenMoves(move_ids):
+                return [
+                    stock_moves_dict[move_id]
+                    for move_id in move_ids
+                    if move_id in stock_moves_dict
+                ]
+
             def getReservedAndDoneQuantity(sm):
                 reserved_quantity = 0
-                for l in self.generator.getData(
-                    "stock.move.line",
-                    ids=sm["move_line_ids"],
-                    search=[("state", "not in", ("cancel",))],
-                    object=True,
-                ):
+                for l in sm.move_line_ids:
                     # Done state is only picked up at final move.
                     # Assigned state is also picked up on related moves.
                     if (l.state == "done" and not l.move_id.move_dest_ids) or (
@@ -2274,45 +2258,42 @@ class exporter(object):
 
                         # Possible sales order status are 'draft', 'sent', 'sale', 'done' and 'cancel'
 
-                        # if no stock_move if that SO line is still open, we can consider the line closed
+                        open_moves = getOpenMoves(i["move_ids"])
+                        # Remove all the moves that are the origin move of another one
+                        # This ensures we keep the last move in the chain
+                        orig_moves = {o for m in open_moves for o in m.move_orig_ids}
+                        open_moves = [m for m in open_moves if m not in orig_moves]
                         state = j.get("state", "sale")
-                        if state == "sale" and not any(
-                            x in stock_moves_dict
-                            and stock_moves_dict[x] not in ("cancel", "done")
-                            for x in i["move_ids"]
-                        ):
+                        if state == "sale" and not open_moves:
                             state = "done"
                         if state == "sale":
-                            if i["move_ids"] and any(
-                                [mv_id in stock_moves_dict for mv_id in i["move_ids"]]
-                            ):
-                                for mv_id in i["move_ids"]:
+                            if open_moves:
+                                for sm in open_moves:
                                     sol_name = (
-                                        "%s %s" % (name, mv_id)
+                                        "%s %s" % (name, sm.id)
                                         if len(i["move_ids"]) > 1
                                         else name
                                     )
-                                    sm = stock_moves_dict.get(mv_id, None)
                                     if sm:
-                                        if sm["picking_type_id"]:
+                                        if sm.picking_type_id:
                                             t = self.operation_types.get(
-                                                sm["picking_type_id"][0], None
+                                                sm.picking_type_id.id, None
                                             )
                                             if t and t["code"] == "incoming":
                                                 # Exclude return receipts
                                                 continue
                                         sm_product = (
                                             self.product_product.get(
-                                                sm["product_id"][0], None
+                                                sm.product_id.id, None
                                             )
-                                            if sm["product_id"]
+                                            if sm.product_id
                                             else product
                                         )
                                         if not sm_product:
                                             continue
                                         qty = self.convert_qty_uom(
-                                            sm["product_uom_qty"],
-                                            sm["uom_id"],
+                                            sm.product_uom_qty,
+                                            sm.uom_id.id,
                                             sm_product["template"],
                                         )
                                         reserved_quantity = getReservedAndDoneQuantity(
@@ -2322,7 +2303,8 @@ class exporter(object):
                                         if qty - reserved_quantity > 0:
                                             continue
                                         due = self.formatDateTime(
-                                            sm["date"]
+                                            sm.date
+                                            or i.get("commitment_date", False)
                                             or j.get("commitment_date", False)
                                             or j["date_order"]
                                         )
@@ -2484,13 +2466,13 @@ class exporter(object):
 
                     # Possible sales order status are 'draft', 'sent', 'sale', 'done' and 'cancel'
 
-                    # if no stock_move if that SO line is still open, we can consider the line closed
+                    open_moves = getOpenMoves(i["move_ids"])
+                    # Remove all the moves that are the origin move of another one
+                    # This ensures we keep the last move in the chain
+                    orig_moves = {o for m in open_moves for o in m.move_orig_ids}
+                    open_moves = [m for m in open_moves if m not in orig_moves]
                     state = j.get("state", "sale")
-                    if state == "sale" and not any(
-                        x in stock_moves_dict
-                        and stock_moves_dict[x] not in ("cancel", "done")
-                        for x in i["move_ids"]
-                    ):
+                    if state == "sale" and not open_moves:
                         state = "done"
                         if self.delta < 999:
                             continue
@@ -2503,36 +2485,38 @@ class exporter(object):
                             product["template"],
                         )
                     elif state == "sale":
-                        if i["move_ids"] and any(
-                            [mv_id in stock_moves_dict for mv_id in i["move_ids"]]
-                        ):
-                            for mv_id in i["move_ids"]:
+                        if open_moves:
+                            origin_ids = {
+                                origin.id
+                                for move in open_moves
+                                for origin in move.move_orig_ids
+                            }
+                            for sm in open_moves:
+                                if sm.id in origin_ids:
+                                    continue
                                 sol_name = (
-                                    "%s %s" % (name, mv_id)
+                                    "%s %s" % (name, sm.id)
                                     if len(i["move_ids"]) > 1
                                     else name
                                 )
-                                sm = stock_moves_dict.get(mv_id, None)
                                 if sm:
-                                    if sm["picking_type_id"]:
+                                    if sm.picking_type_id:
                                         t = self.operation_types.get(
-                                            sm["picking_type_id"][0], None
+                                            sm.picking_type_id.id, None
                                         )
                                         if t and t["code"] == "incoming":
                                             # Exclude return receipts
                                             continue
                                     sm_product = (
-                                        self.product_product.get(
-                                            sm["product_id"][0], None
-                                        )
-                                        if sm["product_id"]
+                                        self.product_product.get(sm.product_id.id, None)
+                                        if sm.product_id
                                         else product
                                     )
                                     if not sm_product:
                                         continue
                                     qty = self.convert_qty_uom(
-                                        sm["product_uom_qty"],
-                                        sm["uom_id"],
+                                        sm.product_uom_qty,
+                                        sm.uom_id.id,
                                         sm_product["template"],
                                     )
                                     reserved_quantity = getReservedAndDoneQuantity(sm)
@@ -2543,7 +2527,8 @@ class exporter(object):
                                     ):
                                         continue
                                     due = self.formatDateTime(
-                                        sm["date"]
+                                        sm.date
+                                        or i.get("commitment_date", False)
                                         or j.get("commitment_date", False)
                                         or j["date_order"]
                                     )
@@ -3711,18 +3696,106 @@ class exporter(object):
             arrivals = self.generator.getData(
                 "stock.move",
                 search=[
-                    ("location_id.usage", "=", "transit"),
-                    ("location_dest_id.usage", "=", "internal"),
+                    "&",
                     ("state", "not in", ("done", "cancel")),
+                    "|",
+                    # case 1
+                    # multi-step is enabled, we have a transit location
+                    "&",
+                    ("location_id.usage", "=", "transit"),
+                    (
+                        "location_dest_id.usage",
+                        "=",
+                        "internal",
+                    ),
+                    "&",
+                    "&",
+                    (
+                        "location_id.usage",
+                        "=",
+                        "internal",
+                    ),
+                    # case 2: multi-step is disabled, we have to look for
+                    # for the warehouse at source and destination
+                    # for this case 2:
+                    # we need a python check further down to ensure
+                    # that the 2 warehouses are different
+                    (
+                        "location_dest_id.usage",
+                        "=",
+                        "internal",
+                    ),
+                    "&",
+                    (
+                        "location_id.warehouse_id",
+                        "!=",
+                        False,
+                    ),
+                    (
+                        "location_dest_id.warehouse_id",
+                        "!=",
+                        False,
+                    ),
                 ],
                 object=True,
             )
             for arr in arrivals:
                 try:
+                    # case 2: make sure the source and destination warehouses are different
+                    if (
+                        arr.location_id.usage == "internal"
+                        and arr.location_id.warehouse_id
+                        == arr.location_dest_id.warehouse_id
+                    ):
+                        continue
+
+                    # case 2: create the distribution order:
+                    if arr.location_id.usage == "internal":
+                        origin_wh = self.warehouses.get(arr.location_id.warehouse_id.id)
+                        destination_wh = self.warehouses.get(
+                            arr.location_dest_id.warehouse_id.id
+                        )
+                        product = self.product_product.get(arr.product_id.id)
+                        if not product or not origin_wh or not destination_wh:
+                            continue
+                        qty_reserved_at_origin = (
+                            arr.quantity
+                            if arr.state
+                            in [
+                                "assigned",
+                                "partially_available",
+                            ]  # if it is assigned, then there is some reservation
+                            else 0
+                        )
+                        qty = arr.uom_id._compute_quantity(
+                            arr.product_uom_qty, arr.product_id.uom_id
+                        )
+                        shipping_date = arr.date.strftime("%Y-%m-%d %H:%M:%S")
+                        receipt_date = arr.date_deadline.strftime("%Y-%m-%d %H:%M:%S")
+
+                        yield json.dumps(
+                            {
+                                "ordertype": "DO",
+                                "reference": f"{arr.picking_id.name} {arr.id}",
+                                "start": shipping_date,
+                                "end": receipt_date,
+                                "quantity": qty,
+                                "status": "approved",
+                                "item": {"name": product["name"]},
+                                "location": {"name": destination_wh},
+                                "batch": arr.picking_id.origin,
+                            }
+                            | (
+                                {"origin": {"name": origin_wh}}
+                                if not qty_reserved_at_origin
+                                else {}
+                            )
+                        ) + ",\n"
+                        continue
+
+                    # case 1: interwarehouse transfer with a transit move
                     deps = arr.move_orig_ids.filtered(
-                        lambda m: m.location_id.usage == "internal"
-                        and m.location_dest_id.usage == "transit"
-                        and m.state != "cancel"
+                        lambda m: m.state not in ["cancel","done"]
                     )
                     if not deps:
                         continue  # orphan arrival, very likely not an interwarehouse transfer
@@ -3779,9 +3852,10 @@ class exporter(object):
                             "start": shipping_date,
                             "end": receipt_date,
                             "quantity": qty,
-                            "status": "confirmed",
+                            "status": "approved",
                             "item": {"name": product["name"]},
                             "location": {"name": destination_wh},
+                            "batch": arr.picking_id.origin,
                         }
                         | (
                             {"origin": {"name": origin_wh}}
@@ -4262,7 +4336,7 @@ class exporter(object):
 
             # Root of the item hierarchy, ie the root product category of odoo
             roots = [
-                "All items",  # We use the default 'All items' from Frepple to have one less level of hierarchy
+                # "All items",  # We use the default 'All items' from Frepple to have one less level of hierarchy
             ]
 
             # Collect the distributions. The key is what frepple makes unique as well,
